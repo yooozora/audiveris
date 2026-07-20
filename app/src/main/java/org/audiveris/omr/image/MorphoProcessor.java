@@ -21,10 +21,17 @@
 // </editor-fold>
 package org.audiveris.omr.image;
 
+import org.audiveris.omr.constant.Constant;
+import org.audiveris.omr.constant.ConstantSet;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import ij.process.ByteProcessor;
+
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Class <code>MorphoProcessor</code>
@@ -36,7 +43,13 @@ public class MorphoProcessor
 {
     //~ Static fields/initializers -----------------------------------------------------------------
 
+    private static final Constants constants = new Constants();
+
     private static final Logger logger = LoggerFactory.getLogger(MorphoProcessor.class);
+
+    private static final AtomicBoolean openClFailureLogged = new AtomicBoolean();
+
+    private static final AtomicBoolean invalidBackendLogged = new AtomicBoolean();
 
     public static final int BINF = -256;
 
@@ -66,6 +79,8 @@ public class MorphoProcessor
 
     private final int[][] pg_minus;
 
+    private final Supplier<MorphologyAccelerator> acceleratorSupplier;
+
     int width;
 
     int height;
@@ -79,7 +94,20 @@ public class MorphoProcessor
      */
     public MorphoProcessor (StructureElement se)
     {
+        this(se, OpenClMorphologyAccelerator::getInstance);
+    }
+
+    /**
+     * Creates a processor with an accelerator supplier, primarily for deterministic fallback tests.
+     *
+     * @param se                  the structuring element for processing
+     * @param acceleratorSupplier lazy accelerator supplier
+     */
+    MorphoProcessor (StructureElement se,
+                     Supplier<MorphologyAccelerator> acceleratorSupplier)
+    {
         this.se = se;
+        this.acceleratorSupplier = acceleratorSupplier;
         width = se.getWidth();
         height = se.getHeight();
         minus_se = new StructureElement(se.H(se.Delta(SGRAD), HMINUS), width);
@@ -104,6 +132,119 @@ public class MorphoProcessor
      * @param ip the ImageProcessor
      */
     public void close (ByteProcessor ip)
+    {
+        close(
+                ip,
+                parseBackend(constants.backend.getValue()),
+                constants.minOpenClPixels.getValue());
+    }
+
+    /**
+     * Performs closing with an explicit backend request and size threshold.
+     *
+     * @param ip            the ImageProcessor
+     * @param backend       requested backend
+     * @param minOpenClSize minimum image size eligible for OpenCL processing
+     */
+    void close (ByteProcessor ip,
+                Backend backend,
+                int minOpenClSize)
+    {
+        final byte[] pixels = (byte[]) ip.getPixels();
+        final boolean largeEnough = pixels.length >= Math.max(0, minOpenClSize);
+        final boolean tryOpenCl = (backend != Backend.CPU) && largeEnough;
+        RuntimeException openClRuntimeFailure = null;
+        LinkageError openClLinkageFailure = null;
+
+        if (tryOpenCl) {
+            final long openClStart = System.nanoTime();
+            OpenClOutcome outcome = null;
+
+            try {
+                final MorphologyAccelerator accelerator = acceleratorSupplier.get();
+                final long initializationNanos = System.nanoTime() - openClStart;
+                long hostCopyStart = System.nanoTime();
+                final byte[] acceleratedPixels = pixels.clone();
+                long hostCopyNanos = System.nanoTime() - hostCopyStart;
+                final MorphologyAccelerator.Timings timings = accelerator.close(
+                        acceleratedPixels,
+                        ip.getWidth(),
+                        ip.getHeight(),
+                        pg);
+                final String deviceName = accelerator.deviceName();
+
+                // Publish the accelerated result only after the complete backend call succeeds.
+                // This keeps the reference pixels pristine when a driver fails after a partial
+                // write, so the CPU fallback always starts from the original image.
+                hostCopyStart = System.nanoTime();
+                System.arraycopy(acceleratedPixels, 0, pixels, 0, pixels.length);
+                hostCopyNanos += System.nanoTime() - hostCopyStart;
+                outcome = new OpenClOutcome(
+                        deviceName,
+                        initializationNanos,
+                        timings,
+                        hostCopyNanos,
+                        System.nanoTime() - openClStart);
+            } catch (RuntimeException ex) {
+                openClRuntimeFailure = ex;
+            } catch (LinkageError ex) {
+                openClLinkageFailure = ex;
+            }
+
+            if (outcome != null) {
+                logger.info(
+                        "Morphology backend=OPENCL requested={} device=\"{}\" pixels={} "
+                                + "initMs={} uploadMs={} dilationMs={} erosionMs={} "
+                                + "downloadMs={} hostCopyMs={} totalMs={}",
+                        backend,
+                        outcome.deviceName(),
+                        pixels.length,
+                        toMillis(outcome.initializationNanos()),
+                        toMillis(outcome.timings().uploadNanos()),
+                        toMillis(outcome.timings().dilationNanos()),
+                        toMillis(outcome.timings().erosionNanos()),
+                        toMillis(outcome.timings().downloadNanos()),
+                        toMillis(outcome.hostCopyNanos()),
+                        toMillis(outcome.totalNanos()));
+
+                return;
+            }
+
+            final Throwable failure = (openClRuntimeFailure != null) //
+                    ? openClRuntimeFailure : openClLinkageFailure;
+
+            if (openClFailureLogged.compareAndSet(false, true)) {
+                logger.warn(
+                        "Morphology requested={} could not use OpenCL; falling back to CPU: {}",
+                        backend,
+                        failure.toString());
+            } else {
+                logger.debug("OpenCL morphology unavailable; using CPU", failure);
+            }
+        }
+
+        final long cpuStart = System.nanoTime();
+        closeCpu(ip);
+        final long cpuNanos = System.nanoTime() - cpuStart;
+
+        if (largeEnough) {
+            logger.info(
+                    "Morphology backend=CPU requested={} pixels={} totalMs={}",
+                    backend,
+                    pixels.length,
+                    toMillis(cpuNanos));
+        }
+    }
+
+    //----------//
+    // closeCpu //
+    //----------//
+    /**
+     * Reference Java implementation of gray-level dilation followed by erosion.
+     *
+     * @param ip the ImageProcessor
+     */
+    void closeCpu (ByteProcessor ip)
     {
         int width = ip.getWidth();
         int height = ip.getHeight();
@@ -382,6 +523,32 @@ public class MorphoProcessor
         return wnd;
     }
 
+    //--------------//
+    // parseBackend //
+    //--------------//
+    static Backend parseBackend (String value)
+    {
+        try {
+            return Backend.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException | NullPointerException ex) {
+            if (invalidBackendLogged.compareAndSet(false, true)) {
+                logger.warn(
+                        "Unknown morphology backend '{}'; using AUTO (expected AUTO, CPU or OPENCL)",
+                        value);
+            }
+
+            return Backend.AUTO;
+        }
+    }
+
+    //----------//
+    // toMillis //
+    //----------//
+    private static double toMillis (long nanos)
+    {
+        return Math.rint((nanos / 1_000.0)) / 1_000.0;
+    }
+
     //------//
     // open //
     //------//
@@ -442,5 +609,45 @@ public class MorphoProcessor
         }
 
         System.arraycopy(newpix2, 0, pixels, 0, pixels.length);
+    }
+
+    //~ Inner Classes ------------------------------------------------------------------------------
+
+    /** Available closing implementations. */
+    enum Backend
+    {
+        /** Select OpenCL for large images and otherwise use the CPU. */
+        AUTO,
+
+        /** Always use the reference Java implementation. */
+        CPU,
+
+        /** Request OpenCL for eligible images, with automatic CPU fallback. */
+        OPENCL
+    }
+
+    /** Successful accelerated result metadata, logged only after pixels have been published. */
+    private record OpenClOutcome(String deviceName,
+                                 long initializationNanos,
+                                 MorphologyAccelerator.Timings timings,
+                                 long hostCopyNanos,
+                                 long totalNanos)
+    {
+    }
+
+    //-----------//
+    // Constants //
+    //-----------//
+    private static class Constants
+            extends ConstantSet
+    {
+        private final Constant.String backend = new Constant.String(
+                "AUTO",
+                "Morphology closing backend: AUTO, CPU or OPENCL");
+
+        private final Constant.Integer minOpenClPixels = new Constant.Integer(
+                "pixel",
+                1_000_000,
+                "Minimum image size eligible for OpenCL morphology");
     }
 }

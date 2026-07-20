@@ -47,6 +47,10 @@ via the manual editing of a few music symbols.
 * Available on Windows, Linux and macOS
 * Open source
 
+> **GPU fork:** this branch contains an experimental OpenCL backend for full-page beam morphology,
+> with automatic CPU fallback and reproducible A/B commands. See
+> [GPU_ACCELERATION.md](GPU_ACCELERATION.md).
+
 The core of engine music information (OMR data) is fully documented and made publicly available,
 either directly via XML-based `.omr` project files or via the Java API of this software.   
 Audiveris comes with an integrated exporter to write (a subset of) this OMR data into

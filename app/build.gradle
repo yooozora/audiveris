@@ -95,6 +95,7 @@ dependencies {
         "org.jdesktop.bsaf:bsaf:1.9.2",
         "org.jfree:jfreechart:1.5.6",
         "org.jgrapht:jgrapht-core:1.5.2",
+        "org.jocl:jocl:2.0.6",
         "org.kohsuke:github-api:1.330",
         "org.reflections:reflections:0.10.2",
         "org.slf4j:slf4j-api:2.0.17",
@@ -187,6 +188,11 @@ tasks.run {
         logger.warn("run. cmdLineArgs: {}", cmdLineArgs)
         args cmdLineArgs.split(',')
     }
+}
+
+tasks.withType(Test).configureEach {
+    // JOCL uses JNI to reach the vendor OpenCL runtime.
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
 }
 
 // Generate application.jar
